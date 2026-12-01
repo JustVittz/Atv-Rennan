@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ControlPanel, type ChatMessage, type TabKey } from './components/ControlPanel';
+import type { AnalysisProgressState } from './components/AnalysisProgress';
+import { ControlPanel, type TabKey } from './components/ControlPanel';
 import { RobotIcon } from './components/Icons';
 import { SpeechBubble } from './components/SpeechBubble';
-import { analyzeResume, type ResumeAnalysis } from './lib/analyze';
-import { answerMessage, classifyMessage } from './lib/chat';
+import type { ResumeAnalysis } from './lib/analyze';
+import { requestAnalysis, requestReply, type ConversationMessage } from './lib/api';
 import { extractText } from './lib/extract';
 import { addHistory, loadHistory, removeHistory, type HistoryEntry } from './lib/store';
 import type { Tip } from './lib/tips';
@@ -12,37 +13,42 @@ import { RobotScene, type RobotMode } from './three/RobotScene';
 
 const score = (value: number) => value.toFixed(1).replace('.', ',');
 
+interface ActiveResume {
+  fileName: string;
+  text: string;
+  analysis: ResumeAnalysis;
+}
+
 export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const bubbleLayerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<RobotScene | null>(null);
   const flow = useRef(0);
-  const chatFlow = useRef(0);
   const bubbleDone = useRef<(() => void) | undefined>(undefined);
   const uploadStrikesRef = useRef(0);
-  const chatStrikesRef = useRef(0);
-  const busyRef = useRef(false);
+  const analysisRequest = useRef<{ controller: AbortController; file: File } | null>(null);
+  const chatRequest = useRef<AbortController | null>(null);
 
   const [mode, setMode] = useState<RobotMode>('typing');
   const [tab, setTab] = useState<TabKey | null>(null);
   const [invited, setInvited] = useState(false);
   const [bubble, setBubble] = useState<{ id: string; text: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [busyLabel, setBusyLabel] = useState('');
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressState | null>(null);
+  const [retryFile, setRetryFile] = useState<File | null>(null);
   const [uploadStrikes, setUploadStrikes] = useState(0);
-  const [chatStrikes, setChatStrikes] = useState(0);
-  const [result, setResult] = useState<ResumeAnalysis | null>(null);
-  const [resultFile, setResultFile] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState('');
+  const [activeResume, setActiveResume] = useState<ActiveResume | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [chat, setChat] = useState<ChatMessage[]>([]);
+  const [chat, setChat] = useState<ConversationMessage[]>([]);
+  const [chatDraft, setChatDraft] = useState('');
+  const [pendingMessage, setPendingMessage] = useState<ConversationMessage | null>(null);
+  const [chatError, setChatError] = useState('');
   const [tipsLocked, setTipsLocked] = useState(false);
   const [activeTip, setActiveTip] = useState<string | null>(null);
-  const [chatThinking, setChatThinking] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
 
   const alive = (id: number) => flow.current === id;
 
-  // O balão só sai da tela quando o usuário clica nele.
   const say = useCallback((text: string, options?: { onEnd?: () => void }) => {
     bubbleDone.current = options?.onEnd;
     setBubble({ id: uid(), text });
@@ -81,6 +87,10 @@ export default function App() {
 
     return () => {
       flow.current += 1;
+      analysisRequest.current?.controller.abort();
+      analysisRequest.current = null;
+      chatRequest.current?.abort();
+      chatRequest.current = null;
       scene?.dispose();
       sceneRef.current = null;
     };
@@ -99,133 +109,139 @@ export default function App() {
     setUploadStrikes(value);
   };
 
-  const setChatWarnings = (value: number) => {
-    chatStrikesRef.current = value;
-    setChatStrikes(value);
+  const clearResumeAndChat = () => {
+    chatRequest.current?.abort();
+    chatRequest.current = null;
+    setActiveResume(null);
+    setChat([]);
+    setChatDraft('');
+    setPendingMessage(null);
+    setChatError('');
   };
 
-  const setBusyState = (value: boolean, label = '') => {
-    busyRef.current = value;
-    setBusy(value);
-    setBusyLabel(label);
-  };
-
-  const rejectRobot = async (kind: 'uploads' | 'chat') => {
+  const rejectUploads = async () => {
     const id = ++flow.current;
+    clearResumeAndChat();
     setTab(null);
     setMode('sad');
-    setBusyState(false);
     setUploads(0);
-    setChatWarnings(0);
-    chatFlow.current += 1;
-    setChatThinking(false);
-    say(
-      kind === 'uploads'
-        ? 'Sinceramente? Eu estou aqui para avaliar currículos e você está desperdiçando o meu tempo. Quatro arquivos errados. Volto ao meu trabalho.'
-        : 'Já avisei: aqui só se fala de currículo. Quatro mensagens fora do tema é falta de respeito com o meu tempo. Volto ao trabalho.',
-      {},
-    );
-    await sleep(4600);
+    say('Não consegui analisar quatro arquivos seguidos. Você pode me chamar para tentar de novo.');
+    await sleep(2400);
     if (!alive(id)) return;
     setMode('typing');
     setInvited(false);
-    setResult(null);
-    setResultFile(null);
   };
 
   const invalidUpload = (detail: string) => {
     const next = uploadStrikesRef.current + 1;
     setUploads(next);
+    setUploadError(detail);
+    setBubble(null);
     setMode('attentive');
     if (next >= 4) {
-      void rejectRobot('uploads');
+      void rejectUploads();
       return;
     }
-    say(detail, {});
+  };
+
+  const abortAnalysis = () => {
+    const request = analysisRequest.current;
+    if (!request) return null;
+    analysisRequest.current = null;
+    request.controller.abort();
+    setAnalysisProgress(null);
+    return request.file;
+  };
+
+  const cancelAnalysis = () => {
+    const file = abortAnalysis();
+    if (!file) return;
+    setRetryFile(file);
+    setBubble(null);
+    setMode('attentive');
   };
 
   const handleFile = async (file: File) => {
-    if (busyRef.current) return;
-    const id = ++flow.current;
-    setBusyState(true, 'Lendo o arquivo…');
-    setMode('attentive');
-
-    const extracted = await extractText(file);
-    if (!alive(id)) return;
-
-    if (!extracted.ok) {
-      setBusyState(false);
-      invalidUpload(extracted.reason);
-      return;
-    }
-
-    const assessment = analyzeResume(extracted.text, file.name);
-    if (assessment.verdict === 'recusado') {
-      setBusyState(false);
-      invalidUpload(`${assessment.reason} ${assessment.detail}`);
-      return;
-    }
-
-    setUploads(0);
-    setResult(null);
-    setResultFile(null);
-    setTab(null);
-    setMode('printing');
-    setBusyState(true, 'Imprimindo o currículo…');
-    say('Currículo recebido. Vou imprimir para ler com calma.', {});
-
-    await sleep(2500);
-    if (!alive(id)) return;
-
+    if (analysisRequest.current) return;
+    const request = { controller: new AbortController(), file };
+    const startedAt = performance.now();
+    analysisRequest.current = request;
+    clearResumeAndChat();
+    setUploadError('');
+    setRetryFile(null);
+    setAnalysisProgress({ fileName: file.name, startedAt, extraction: null });
     setMode('reading');
-    setBusyState(true, 'Lendo e avaliando o documento…');
 
-    await sleep(2900);
-    if (!alive(id)) return;
+    try {
+      const extracted = await extractText(file, { signal: request.controller.signal });
+      if (analysisRequest.current !== request) return;
+      if (!extracted.ok) {
+        invalidUpload(extracted.reason);
+        return;
+      }
 
-    setMode('analyzing');
-    setBusyState(true, 'Calculando a nota e montando o relatório…');
-    say('Hmm… deixa eu cruzar as informações e calcular.', {});
+      setMode('analyzing');
+      setAnalysisProgress({
+        fileName: file.name,
+        startedAt,
+        extraction: { words: extracted.text.split(/\s+/u).length, pages: extracted.pages },
+      });
+      say('Recebi o currículo. Vou revisar o conteúdo e preparar seu relatório.');
 
-    await sleep(2700);
-    if (!alive(id)) return;
+      const assessment = await requestAnalysis(extracted.text, file.name, extracted.pages, request.controller.signal);
+      if (analysisRequest.current !== request) return;
+      if (assessment.verdict === 'recusado') {
+        invalidUpload(assessment.reason);
+        return;
+      }
 
-    const entry: HistoryEntry = {
-      id: uid(),
-      fileName: file.name,
-      createdAt: new Date().toISOString(),
-      score: assessment.analysis.score,
-      band: assessment.analysis.band,
-      headline: assessment.analysis.headline,
-      analysis: assessment.analysis,
-    };
-
-    setHistory(addHistory(entry));
-    setResult(assessment.analysis);
-    setResultFile(file.name);
-    setMode('attentive');
-    setTab('carregar');
-    setBusyState(false);
-    say(
-      `Pronto. Sua nota ficou em ${score(assessment.analysis.score)} de 100 — ${assessment.analysis.band.toLowerCase()}. O relatório está aberto aí do seu lado.`,
-      {},
-    );
+      const { analysis } = assessment;
+      const entry: HistoryEntry = {
+        id: uid(),
+        fileName: file.name,
+        createdAt: new Date().toISOString(),
+        score: analysis.score,
+        band: analysis.band,
+        headline: analysis.headline,
+        analysis,
+      };
+      setUploads(0);
+      setHistory(addHistory(entry));
+      setActiveResume({ fileName: file.name, text: extracted.text, analysis });
+      setMode('attentive');
+      say(analysis.source === 'heuristic'
+        ? `A IA estava indisponível. Pela análise local, seu currículo recebeu ${score(analysis.score)} de 100. Você já pode ler o relatório.`
+        : `Seu currículo recebeu ${score(analysis.score)} de 100. Você já pode ler o relatório e conversar comigo sobre os ajustes.`);
+    } catch (error) {
+      if (analysisRequest.current !== request) return;
+      setUploadError(
+        error instanceof Error ? error.message : 'Não consegui analisar o currículo. Tente novamente.',
+      );
+      setRetryFile(file);
+      setBubble(null);
+      setMode('attentive');
+    } finally {
+      if (analysisRequest.current === request) {
+        analysisRequest.current = null;
+        setAnalysisProgress(null);
+      }
+    }
   };
 
   const callRobot = async () => {
     const id = ++flow.current;
+    clearResumeAndChat();
+    setUploadError('');
+    setRetryFile(null);
     setInvited(true);
     setTab(null);
-    setResult(null);
-    setResultFile(null);
     setMode('notice');
 
     await sleep(760);
     if (!alive(id)) return;
 
     setMode('greet');
-    say('Oi! Que bom te ver por aqui. Eu sou o Prof. Byte — vamos dar uma olhada no seu currículo?', {
-    });
+    say('Oi! Que bom te ver por aqui. Eu sou o Prof. Byte. Vamos dar uma olhada no seu currículo?');
 
     await sleep(1900);
     if (!alive(id)) return;
@@ -236,14 +252,15 @@ export default function App() {
 
   const exitRobot = async () => {
     const id = ++flow.current;
-    chatFlow.current += 1;
-    setChatThinking(false);
+    abortAnalysis();
+    clearResumeAndChat();
+    setUploadError('');
+    setRetryFile(null);
     setTab(null);
     setActiveTip(null);
     setTipsLocked(false);
     setMode('goodbye');
-    say('Foi um prazer. Cuide bem do seu currículo — e volte quando quiser conversar.', {
-    });
+    say('Foi um prazer. Cuide bem do seu currículo e volte quando quiser conversar.');
 
     await sleep(2400);
     if (!alive(id)) return;
@@ -251,7 +268,6 @@ export default function App() {
     setMode('typing');
     setInvited(false);
     setUploads(0);
-    setChatWarnings(0);
   };
 
   const handleTip = (tip: Tip) => {
@@ -267,46 +283,46 @@ export default function App() {
     });
   };
 
-  const handleSend = (text: string) => {
-    const classified = classifyMessage(text);
-    const reply = answerMessage(text, classified.onTopic);
-    const turn = ++chatFlow.current;
+  const handleSend = async () => {
+    const content = chatDraft.trim();
+    if (!content || analysisRequest.current || chatRequest.current) return;
 
-    setChat((previous) => [...previous, { id: uid(), role: 'user', text }]);
-    setChatThinking(true);
-    setMode('attentive');
+    const request = new AbortController();
+    const question: ConversationMessage = { id: uid(), role: 'user', content };
+    const messages = [...chat, question];
+    const context = activeResume
+      ? {
+          text: activeResume.text,
+          analysis: {
+            score: activeResume.analysis.score,
+            summary: activeResume.analysis.summary,
+            improvements: activeResume.analysis.improvements,
+          },
+        }
+      : undefined;
 
-    // Ele "pensa", digita e só então responde — em balão, como se estivesse falando.
-    const delay =
-      900 + Math.min(1800, text.length * 24) + Math.min(2400, reply.text.length * 7);
+    chatRequest.current = request;
+    setPendingMessage(question);
+    setChatError('');
+    setMode('analyzing');
 
-    window.setTimeout(() => {
-      if (chatFlow.current !== turn) return;
-      setChatThinking(false);
-      setChat((previous) => [
-        ...previous,
-        { id: uid(), role: 'bot', text: reply.text, flagged: reply.offTopic },
-      ]);
-      say(reply.text);
-
-      if (!reply.offTopic) {
-        setChatWarnings(0);
+    try {
+      const reply = await requestReply(messages, context, request.signal);
+      if (chatRequest.current !== request) return;
+      setChat([...messages, { id: uid(), role: 'assistant', content: reply }]);
+      setChatDraft('');
+    } catch (error) {
+      if (chatRequest.current !== request) return;
+      setChatError(
+        error instanceof Error ? error.message : 'Não consegui responder. Tente enviar a pergunta novamente.',
+      );
+    } finally {
+      if (chatRequest.current === request) {
+        chatRequest.current = null;
+        setPendingMessage(null);
         setMode('attentive');
-        return;
       }
-
-      setMode('sad');
-      const next = chatStrikesRef.current + 1;
-      setChatWarnings(next);
-      if (next >= 4) {
-        void rejectRobot('chat');
-        return;
-      }
-
-      window.setTimeout(() => {
-        if (chatFlow.current === turn) setMode('attentive');
-      }, 2200);
-    }, delay);
+    }
   };
 
   const handleRemoveHistory = (id: string) => {
@@ -315,12 +331,12 @@ export default function App() {
 
   const handleTab = (nextTab: TabKey) => {
     setTab(nextTab);
-    setMode('attentive');
+    if (!analysisRequest.current && !chatRequest.current) setMode('attentive');
     setActiveTip(null);
     setTipsLocked(false);
   };
 
-  const showIntro = !invited && !busy;
+  const showIntro = !invited && !analysisProgress;
 
   return (
     <div className="app">
@@ -349,8 +365,9 @@ export default function App() {
             mudar antes da próxima vaga.
           </p>
           <ul className="intro-list">
-            <li>Nota e análise de 0,0 a 100,0</li>
-            <li>Informações essenciais e estrutura</li>
+            <li>Nota e relatório com IA</li>
+            <li>Currículo adaptado a uma vaga em formato ATS</li>
+            <li>Chat sobre seu currículo e os próximos ajustes</li>
             <li>Dicas e histórico no seu navegador</li>
           </ul>
         </div>
@@ -361,13 +378,6 @@ export default function App() {
           <SpeechBubble key={bubble.id} text={bubble.text} onDismiss={dismissBubble} />
         )}
       </div>
-
-      {busy && (
-        <div className="status-card" role="status" aria-live="polite">
-          <span className="spinner" />
-          {busyLabel}
-        </div>
-      )}
 
       {showIntro && (
         <div className="dock">
@@ -383,14 +393,18 @@ export default function App() {
         tab={tab ?? 'carregar'}
         onTab={handleTab}
         onExit={() => void exitRobot()}
-        busy={busy}
+        analysisProgress={analysisProgress}
+        onCancelAnalysis={cancelAnalysis}
+        onRetryAnalysis={retryFile ? () => void handleFile(retryFile) : undefined}
         onFile={(file) => void handleFile(file)}
         uploadStrikes={uploadStrikes}
-        result={result}
-        resultFile={resultFile}
+        uploadError={uploadError}
+        result={activeResume?.analysis ?? null}
+        resultFile={activeResume?.fileName ?? null}
         onClearResult={() => {
-          setResult(null);
-          setResultFile(null);
+          clearResumeAndChat();
+          setUploadError('');
+          setBubble(null);
           setMode('attentive');
         }}
         history={history}
@@ -399,9 +413,11 @@ export default function App() {
         tipsLocked={tipsLocked}
         activeTip={activeTip}
         chat={chat}
-        onSend={handleSend}
-        chatStrikes={chatStrikes}
-        chatThinking={chatThinking}
+        chatDraft={chatDraft}
+        onChatDraft={setChatDraft}
+        onSend={() => void handleSend()}
+        pendingMessage={pendingMessage}
+        chatError={chatError}
       />
 
       {webglError && (

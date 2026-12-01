@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { QUICK_QUESTIONS } from '../lib/chat';
+import { MAX_CHAT_MESSAGE_LENGTH, type ConversationMessage } from '../lib/api';
 import { formatDate, formatTime } from '../lib/util';
 import type { ResumeAnalysis } from '../lib/analyze';
 import type { HistoryEntry } from '../lib/store';
 import { TIPS, type Tip } from '../lib/tips';
+import { AnalysisProgress, type AnalysisProgressState } from './AnalysisProgress';
 import { AnalysisView } from './AnalysisView';
+import { ChatReply } from './ChatReply';
+import { ResumeGenerator } from './ResumeGenerator';
 import {
   AlertIcon,
   ArchiveIcon,
@@ -18,23 +21,19 @@ import {
   UploadIcon,
 } from './Icons';
 
-export type TabKey = 'carregar' | 'dicas' | 'historico' | 'conversar' | 'sair';
-
-export interface ChatMessage {
-  id: string;
-  role: 'user' | 'bot';
-  text: string;
-  flagged?: boolean;
-}
+export type TabKey = 'carregar' | 'gerar' | 'dicas' | 'historico' | 'conversar' | 'sair';
 
 interface ControlPanelProps {
   open: boolean;
   tab: TabKey;
   onTab: (tab: TabKey) => void;
   onExit: () => void;
-  busy: boolean;
+  analysisProgress: AnalysisProgressState | null;
+  onCancelAnalysis: () => void;
+  onRetryAnalysis?: () => void;
   onFile: (file: File) => void;
   uploadStrikes: number;
+  uploadError: string;
   result: ResumeAnalysis | null;
   resultFile: string | null;
   onClearResult: () => void;
@@ -43,18 +42,34 @@ interface ControlPanelProps {
   onTip: (tip: Tip) => void;
   tipsLocked: boolean;
   activeTip: string | null;
-  chat: ChatMessage[];
-  onSend: (text: string) => void;
-  chatStrikes: number;
-  chatThinking: boolean;
+  chat: ConversationMessage[];
+  chatDraft: string;
+  onChatDraft: (text: string) => void;
+  onSend: () => void;
+  pendingMessage: ConversationMessage | null;
+  chatError: string;
 }
 
 const TABS: Array<{ key: TabKey; label: string; icon: ReactNode }> = [
   { key: 'carregar', label: 'Carregar currículo', icon: <UploadIcon size={18} /> },
+  { key: 'gerar', label: 'Gerar currículo', icon: <SparkIcon size={18} /> },
   { key: 'dicas', label: 'Dicas', icon: <BulbIcon size={18} /> },
   { key: 'historico', label: 'Meus currículos', icon: <ArchiveIcon size={18} /> },
   { key: 'conversar', label: 'Conversar', icon: <ChatIcon size={18} /> },
   { key: 'sair', label: 'Sair', icon: <ExitIcon size={18} /> },
+];
+
+const GENERAL_QUESTIONS = [
+  'Como começar meu currículo?',
+  'Como descrever um projeto?',
+  'Como falar de experiência sem números?',
+  'O que é ATS?',
+];
+
+const RESUME_QUESTIONS = [
+  'Qual ajuste devo fazer primeiro?',
+  'Como posso reescrever meu resumo?',
+  'Como destacar melhor minhas experiências?',
 ];
 
 export function ControlPanel({
@@ -62,9 +77,12 @@ export function ControlPanel({
   tab,
   onTab,
   onExit,
-  busy,
+  analysisProgress,
+  onCancelAnalysis,
+  onRetryAnalysis,
   onFile,
   uploadStrikes,
+  uploadError,
   result,
   resultFile,
   onClearResult,
@@ -74,44 +92,61 @@ export function ControlPanel({
   tipsLocked,
   activeTip,
   chat,
+  chatDraft,
+  onChatDraft,
   onSend,
-  chatStrikes,
-  chatThinking,
+  pendingMessage,
+  chatError,
 }: ControlPanelProps) {
   const [dragging, setDragging] = useState(false);
-  const [draft, setDraft] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [generatorVisited, setGeneratorVisited] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const uploadRef = useRef<HTMLDivElement>(null);
+  const reportRef = useRef<HTMLElement>(null);
+  const progressWasVisible = useRef(false);
   const logRef = useRef<HTMLDivElement>(null);
+  const latestReplyRef = useRef<HTMLDivElement>(null);
+  const busy = analysisProgress !== null;
 
   useEffect(() => {
-    if (tab === 'conversar' && logRef.current) {
-      logRef.current.scrollTop = logRef.current.scrollHeight;
+    const log = logRef.current;
+    if (tab !== 'conversar' || !log) return;
+
+    const reply = latestReplyRef.current;
+    log.scrollTop = reply
+      ? log.scrollTop + reply.getBoundingClientRect().top - log.getBoundingClientRect().top
+      : log.scrollHeight;
+  }, [chat, pendingMessage, tab]);
+
+  useEffect(() => {
+    const progressVisible = busy && tab === 'carregar';
+    if (progressWasVisible.current && !progressVisible && tab === 'carregar') {
+      (reportRef.current ?? uploadRef.current)?.focus();
     }
-  }, [chat, tab]);
+    progressWasVisible.current = progressVisible;
+  }, [busy, tab]);
 
   const pickTab = (key: TabKey) => {
     if (key === 'sair') {
+      setGeneratorVisited(false);
       onExit();
       return;
     }
+    if (key === 'gerar') setGeneratorVisited(true);
     onTab(key);
   };
 
   const handleFile = (file: File | undefined | null) => {
-    if (!file) return;
+    if (!file || busy) return;
     onFile(file);
   };
 
-  const submit = () => {
-    const text = draft.trim();
-    if (!text) return;
-    onSend(text);
-    setDraft('');
-  };
+  const sendingDisabled = busy || pendingMessage !== null;
+  const visibleMessages = pendingMessage ? [...chat, pendingMessage] : chat;
 
   return (
-    <aside className={`panel${open ? ' open' : ''}`} aria-hidden={!open}>
+    <aside className={`panel${open ? ' open' : ''}`} aria-hidden={!open} inert={!open}>
       <header className="panel-head">
         <div className="panel-avatar">
           <RobotIcon size={22} />
@@ -119,13 +154,13 @@ export function ControlPanel({
         <div>
           <p className="panel-name">Prof. Byte</p>
           <p className="panel-role">
-            <span className="live-dot" /> Avaliador de currículos · online
+            <span className="live-dot" /> Avaliador de currículos
           </p>
         </div>
         <span className="panel-badge">v1.0</span>
       </header>
 
-      <nav className="panel-nav" aria-label="Seções do assistente">
+      <nav className="panel-nav with-generator" aria-label="Seções do assistente">
         {TABS.map((item) => (
           <button
             key={item.key}
@@ -134,6 +169,7 @@ export function ControlPanel({
               item.key === 'sair' ? ' danger' : ''
             }`}
             onClick={() => pickTab(item.key)}
+            aria-current={tab === item.key ? 'true' : undefined}
           >
             {item.icon}
             <span>{item.label}</span>
@@ -142,43 +178,61 @@ export function ControlPanel({
       </nav>
 
       <div className="panel-body">
+        {busy && tab !== 'carregar' && (
+          <button type="button" className="btn ghost analysis-progress-link" onClick={() => onTab('carregar')}>
+            <span className="spinner" aria-hidden="true" />
+            Acompanhar análise
+          </button>
+        )}
+
         {tab === 'carregar' && (
           <div className="tab-content">
-            {result && resultFile ? (
-              <AnalysisView
-                analysis={result}
-                fileName={resultFile}
-                onReset={onClearResult}
-              />
+            {analysisProgress ? (
+              <AnalysisProgress progress={analysisProgress} onCancel={onCancelAnalysis} />
+            ) : result && resultFile ? (
+              <section ref={reportRef} tabIndex={-1} aria-label="Relatório da análise">
+                <AnalysisView
+                  analysis={result}
+                  fileName={resultFile}
+                  onReset={onClearResult}
+                  onChat={() => onTab('conversar')}
+                />
+              </section>
             ) : (
               <>
                 <div className="tab-intro">
                   <span className="eyebrow eyebrow-green">Avaliação completa</span>
                   <h2>Envie o seu currículo</h2>
                   <p>
-                    Eu leio o texto do arquivo, verifico as informações, a importância de cada
-                    uma, a estrutura e devolvo uma nota de 0 a 100 com um plano de ação.
+                    A IA avalia o conteúdo e a estrutura do currículo, atribui uma nota de 0 a
+                    100 e sugere por onde começar a revisão.
                   </p>
                 </div>
 
-                {uploadStrikes > 0 && (
-                  <div className="alert">
+                {uploadError && (
+                  <div className="alert" role="alert">
                     <AlertIcon size={18} />
                     <div>
-                      <strong>
-                        Ainda não reconheci um currículo ({uploadStrikes} de 3 avisos).
-                      </strong>
-                      <p>
-                        {uploadStrikes >= 3
-                          ? 'Cuidado: na próxima tentativa inválida eu encerro a sessão.'
-                          : 'Envie um PDF, DOCX ou TXT com suas experiências, formação e contato.'}
-                      </p>
+                      <strong>{uploadError}</strong>
+                      {uploadStrikes >= 3 && (
+                        <p>Na próxima tentativa inválida, a sessão será encerrada.</p>
+                      )}
                     </div>
                   </div>
                 )}
 
+                {onRetryAnalysis && (
+                  <div className="analysis-retry">
+                    {!uploadError && <p role="status">Análise cancelada.</p>}
+                    <button type="button" className="btn ghost small" onClick={onRetryAnalysis}>
+                      Tentar o mesmo arquivo
+                    </button>
+                  </div>
+                )}
+
                 <div
-                  className={`dropzone${dragging ? ' dragging' : ''}${busy ? ' busy' : ''}`}
+                  ref={uploadRef}
+                  className={`dropzone${dragging ? ' dragging' : ''}`}
                   onDragOver={(event) => {
                     event.preventDefault();
                     setDragging(true);
@@ -203,7 +257,7 @@ export function ControlPanel({
                   <span className="dropzone-icon">
                     <FileIcon size={26} />
                   </span>
-                  <strong>{busy ? 'Processando…' : 'Arraste seu currículo aqui'}</strong>
+                  <strong>Arraste seu currículo aqui</strong>
                   <span>ou clique para escolher no computador</span>
                   <small>PDF · DOCX · TXT · até 8 MB</small>
                   <input
@@ -236,13 +290,20 @@ export function ControlPanel({
                   <article>
                     <h5>Privacidade</h5>
                     <p>
-                      O arquivo é lido no seu navegador. Só o resultado resumido fica salvo em
-                      "Meus currículos", neste dispositivo.
+                      O navegador extrai o texto e o envia ao servidor do Prof. Byte, que o
+                      repassa ao modelo configurado para análise e chat. O histórico deste
+                      navegador guarda os relatórios. As conversas ficam disponíveis durante a sessão.
                     </p>
                   </article>
                 </div>
               </>
             )}
+          </div>
+        )}
+
+        {open && generatorVisited && (
+          <div hidden={tab !== 'gerar'}>
+            <ResumeGenerator />
           </div>
         )}
 
@@ -356,46 +417,52 @@ export function ControlPanel({
         {tab === 'conversar' && (
           <div className="tab-content chat">
             <div className="tab-intro compact">
-              <span className="eyebrow eyebrow-green">Só currículo e carreira</span>
               <h2>Conversar com o Prof. Byte</h2>
-              <p>
-                Pergunte sobre estrutura, experiências, palavras-chave, entrevistas. Eu respondo
-                por balão, aqui na cena — e assuntos fora do tema eu recuso.
-              </p>
+              {resultFile ? (
+                <p>Conversando sobre <strong>{resultFile}</strong></p>
+              ) : (
+                <p>
+                  Tire dúvidas sobre currículo, vagas e entrevistas. Envie um currículo para
+                  receber orientações sobre o seu documento.
+                </p>
+              )}
             </div>
 
-            <div className="chat-log" ref={logRef}>
+            <div className="chat-log" ref={logRef} role="log" aria-label="Conversa com o Prof. Byte">
               <div className="chat-message bot">
-                <span className="chat-avatar">
+                <span className="chat-avatar" aria-hidden="true">
                   <RobotIcon size={16} />
                 </span>
-                <p>
-                  Pois não. Pergunte o que quiser sobre o seu currículo — ou escolha uma das
-                  sugestões abaixo.
+                <p className="chat-content">
+                  {resultFile
+                    ? 'Quer entender a nota, reescrever uma seção ou decidir qual ajuste fazer primeiro?'
+                    : 'Em que posso ajudar na sua busca por emprego?'}
                 </p>
               </div>
-              {chat.map((message) => (
+              {visibleMessages.map((message, index) => (
                 <div
                   key={message.id}
-                  className={`chat-message ${message.role}${
-                    message.flagged ? ' flagged' : ''
-                  }`}
+                  className={`chat-message ${message.role === 'assistant' ? 'bot' : 'user'}`}
+                  ref={message.role === 'assistant' && index === visibleMessages.length - 1 ? latestReplyRef : undefined}
                 >
-                  {message.role === 'bot' && (
-                    <span className="chat-avatar">
+                  {message.role === 'assistant' && (
+                    <span className="chat-avatar" aria-hidden="true">
                       <RobotIcon size={16} />
                     </span>
                   )}
-                  <p>{message.text}</p>
+                  {message.role === 'assistant'
+                    ? <ChatReply text={message.content} />
+                    : <p className="chat-content">{message.content}</p>}
                 </div>
               ))}
-              {chatThinking && (
-                <div className="chat-message bot typing" aria-live="polite">
-                  <span className="chat-avatar">
+              {pendingMessage && (
+                <div className="chat-message bot typing">
+                  <span className="chat-avatar" aria-hidden="true">
                     <RobotIcon size={16} />
                   </span>
-                  <p>
-                    <span className="typing-dots">
+                  <p className="chat-content" role="status">
+                    Preparando a resposta
+                    <span className="typing-dots" aria-hidden="true">
                       <span />
                       <span />
                       <span />
@@ -403,43 +470,52 @@ export function ControlPanel({
                   </p>
                 </div>
               )}
-              {chatStrikes > 0 && (
-                <p className="chat-strikes">
-                  Aviso {chatStrikes} de 3 · assunto fora do tema
-                </p>
-              )}
             </div>
 
             <div className="chat-quick">
-              {QUICK_QUESTIONS.map((question) => (
+              {(resultFile ? RESUME_QUESTIONS : GENERAL_QUESTIONS).map((question) => (
                 <button
                   key={question}
                   type="button"
                   className="chip"
-                  onClick={() => setDraft(question)}
+                  onClick={() => onChatDraft(question)}
+                  disabled={sendingDisabled}
                 >
                   {question}
                 </button>
               ))}
             </div>
 
+            {chatError && (
+              <div className="alert" role="alert">
+                <AlertIcon size={18} />
+                <p>{chatError}</p>
+              </div>
+            )}
+
             <form
               className="chat-form"
               onSubmit={(event) => {
                 event.preventDefault();
-                submit();
+                if (!sendingDisabled) onSend();
               }}
             >
               <input
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
+                value={chatDraft}
+                onChange={(event) => onChatDraft(event.target.value)}
                 placeholder="Escreva sobre currículo, vaga, entrevista…"
                 aria-label="Mensagem"
-                maxLength={600}
+                maxLength={MAX_CHAT_MESSAGE_LENGTH}
+                readOnly={sendingDisabled}
               />
-              <button type="submit" className="btn send" disabled={!draft.trim()}>
+              <button
+                type="submit"
+                className="btn send"
+                disabled={sendingDisabled || !chatDraft.trim()}
+                aria-label={chatError ? 'Reenviar mensagem' : 'Enviar mensagem'}
+              >
                 <SendIcon />
-                <span>Enviar</span>
+                <span>{chatError ? 'Reenviar' : 'Enviar'}</span>
               </button>
             </form>
           </div>

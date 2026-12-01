@@ -1,15 +1,16 @@
 import type { CSSProperties } from 'react';
 import { importanceLabel, type ResumeAnalysis } from '../lib/analyze';
-import { AlertIcon, CheckIcon, FileIcon, SparkIcon } from './Icons';
+import { AlertIcon, ChatIcon, CheckIcon, FileIcon, SparkIcon } from './Icons';
 
 interface AnalysisViewProps {
   analysis: ResumeAnalysis;
   fileName: string;
   onReset?: () => void;
+  onChat?: () => void;
   compact?: boolean;
 }
 
-export function AnalysisView({ analysis, fileName, onReset, compact = false }: AnalysisViewProps) {
+export function AnalysisView({ analysis, fileName, onReset, onChat, compact = false }: AnalysisViewProps) {
   const gaugeStyle = { ['--pct' as string]: `${analysis.score}%` } as CSSProperties;
   const found = analysis.sections.filter((section) => section.found).length;
 
@@ -23,9 +24,14 @@ export function AnalysisView({ analysis, fileName, onReset, compact = false }: A
           </div>
         </div>
         <div className="analysis-head">
-          <span className="eyebrow eyebrow-green">{analysis.band}</span>
+          <span className="eyebrow eyebrow-green">
+            {analysis.band} · {analysis.source === 'ai' ? 'Análise com IA' : 'Análise heurística'}
+          </span>
           <h3>{analysis.headline}</h3>
           <p>{analysis.summary}</p>
+          {analysis.source === 'heuristic' && (
+            <p>A IA estava indisponível. Esta nota foi calculada pelas regras locais do Prof. Byte.</p>
+          )}
           <div className="file-chip">
             <FileIcon size={15} />
             <span>{fileName}</span>
@@ -38,6 +44,12 @@ export function AnalysisView({ analysis, fileName, onReset, compact = false }: A
               {found}/{analysis.sections.length} seções
             </span>
           </div>
+          {onChat && (
+            <button type="button" className="btn ghost analysis-chat" onClick={onChat}>
+              <ChatIcon size={17} />
+              Conversar sobre este currículo
+            </button>
+          )}
         </div>
       </div>
 
@@ -144,17 +156,13 @@ export function AnalysisView({ analysis, fileName, onReset, compact = false }: A
         </section>
       )}
 
-      <footer className="analysis-footer">
-        <p>
-          Análise feita no seu navegador, a partir do texto do arquivo. Nada é enviado para
-          servidores.
-        </p>
-        {onReset && (
+      {onReset && (
+        <footer className="analysis-footer">
           <button type="button" className="btn ghost" onClick={onReset}>
             Avaliar outro currículo
           </button>
-        )}
-      </footer>
+        </footer>
+      )}
     </div>
   );
 }
