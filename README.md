@@ -1,3 +1,8 @@
+# integrantes 
+
+Klinger Felix 00000867888
+
+
 # Prof. Byte
 
 O Prof. Byte analisa currículos, responde a perguntas sobre o documento e ajuda a montar uma versão direcionada a uma vaga. O navegador extrai o texto de PDF, DOCX ou TXT. A API Node encaminha o texto para um serviço de IA compatível com Chat Completions da OpenAI.
