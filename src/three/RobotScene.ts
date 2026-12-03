@@ -1,18 +1,10 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { clamp } from '../lib/util';
+import { createRobotModel } from './RobotModel';
+import { RobotMotion, type RobotMode } from './RobotMotion';
+import { RobotStudio } from './RobotStudio';
 
-export type RobotMode =
-  | 'typing'
-  | 'notice'
-  | 'greet'
-  | 'attentive'
-  | 'printing'
-  | 'reading'
-  | 'analyzing'
-  | 'sad'
-  | 'goodbye';
+export type { RobotMode } from './RobotMotion';
 
 export interface Anchor {
   x: number;
@@ -26,44 +18,11 @@ interface RobotSceneOptions {
   onError?: (message: string) => void;
 }
 
-interface ArmRig {
-  side: -1 | 1;
-  shoulder: THREE.Group;
-  elbow: THREE.Group;
-  hand: THREE.Group;
-  target: THREE.Vector3;
-  upperLength: number;
-  lowerLength: number;
-}
-
-interface Rig {
-  root: THREE.Group;
-  body: THREE.Group;
-  torso: THREE.Group;
-  head: THREE.Group;
-  shoulderL: THREE.Group;
-  shoulderR: THREE.Group;
-  arms: { left: ArmRig; right: ArmRig };
-  eyeL: THREE.Mesh;
-  eyeR: THREE.Mesh;
-  browL: THREE.Mesh;
-  browR: THREE.Mesh;
-  antenna: THREE.Group;
-  chestGlow: THREE.Mesh;
-  faceLights: THREE.Mesh[];
-}
-
-const DOWN = new THREE.Vector3(0, -1, 0);
 const UP = new THREE.Vector3(0, 1, 0);
-const tmpV = new THREE.Vector3();
-const tmpV2 = new THREE.Vector3();
-const tmpQ = new THREE.Quaternion();
-const tmpQ2 = new THREE.Quaternion();
-
-const damp = (current: number, target: number, speed: number, dt: number) =>
-  THREE.MathUtils.lerp(current, target, 1 - Math.exp(-speed * dt));
-
-const easeOutCubic = (t: number) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const RIGHT = new THREE.Vector3(1, 0, 0);
+const { damp } = THREE.MathUtils;
+const ANCHOR_INTERVAL = 1 / 30;
+const STACKED_PANEL_WIDTH = 860;
 
 function glowTexture(color: string) {
   const size = 128;
@@ -234,49 +193,47 @@ function diplomaTexture() {
 }
 
 export class RobotScene {
-  private container: HTMLElement;
-  private renderer: THREE.WebGLRenderer;
-  private scene = new THREE.Scene();
-  private camera: THREE.PerspectiveCamera;
-  private clock = new THREE.Clock();
-  private rig!: Rig;
+  private readonly container: HTMLElement;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(38, 1, 0.1, 40);
+  private readonly clock = new THREE.Clock();
+  private readonly motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
+  private readonly disposables = new Set<{ dispose(): void }>();
+  private readonly onAnchor?: (anchor: Anchor) => void;
+  private studio!: RobotStudio;
+  private model!: ReturnType<typeof createRobotModel>;
+  private motion!: RobotMotion;
   private paper!: THREE.Group;
-  private printerLed!: THREE.Mesh;
-  private monitorScreen!: THREE.Mesh;
+  private printerStatus!: THREE.MeshStandardMaterial;
   private frame = 0;
-  private tick = 0;
   private disposed = false;
   private mode: RobotMode = 'typing';
   private modeTime = 0;
   private composed = false;
-  private paperVisible = 0;
-  private paperPosition = new THREE.Vector3(0.8, 0.885, 0.7);
-  private paperRotation = new THREE.Euler(0, 0, 0);
-  private paperScale = 0.02;
+  private width = 1;
+  private height = 1;
   private resizeObserver?: ResizeObserver;
-  private onAnchor?: (anchor: Anchor) => void;
-  private disposables: Array<{ dispose: () => void }> = [];
-  private pose = {
-    headYaw: 0.1,
-    headPitch: 0.28,
-    headRoll: 0,
-    torsoYaw: 0,
-    torsoPitch: 0.05,
-    bodyY: 0,
-    bodyTilt: 0,
-    eyeWide: 1,
-    eyeLift: 0,
-    browRaise: 0,
-    browTilt: 0,
-    antennaSway: 0,
-  };
-  private target = { ...this.pose };
-  private baseQuat = new THREE.Quaternion();
+  private anchorElapsed = ANCHOR_INTERVAL;
+
+  private paperVisible = 0;
+  private paperScale = 0.02;
+  private readonly paperTargetPosition = new THREE.Vector3();
+  private readonly paperTargetRotation = new THREE.Vector3();
+
+  private readonly baseCamera = new THREE.Vector3(-1.18, 1.92, 2.62);
+  private readonly baseQuaternion = new THREE.Quaternion();
+  private readonly inverseBaseQuaternion = new THREE.Quaternion();
+  private readonly yawQuaternion = new THREE.Quaternion();
+  private readonly pitchQuaternion = new THREE.Quaternion();
+  private readonly headPosition = new THREE.Vector3();
+  private readonly localHead = new THREE.Vector3();
+  private readonly anchorPosition = new THREE.Vector3();
+  private readonly tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
   private aimYaw = 0;
   private aimPitch = 0;
-  private desiredNdc = new THREE.Vector2(0, 0.1);
-  private baseCamera = new THREE.Vector3(-1.18, 1.92, 2.62);
-  private lookPoint = new THREE.Vector3(0.05, 1.2, 0.22);
+  private cameraInitialized = false;
+  private mobileAnchorBlend = 0;
 
   constructor(options: RobotSceneOptions) {
     this.container = options.container;
@@ -293,83 +250,47 @@ export class RobotScene {
       throw new Error('WebGL indisponível');
     }
 
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(this.container.clientWidth, this.container.clientHeight);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.domElement.style.display = 'block';
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
-    this.container.appendChild(this.renderer.domElement);
+    try {
+      this.studio = new RobotStudio(this.renderer, this.scene, this.camera);
+      this.scene.fog = new THREE.FogExp2(0x071426, 0.085);
+      this.buildRoom();
+      this.buildDesk();
+      this.buildProps();
 
-    this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 40);
-    this.camera.position.copy(this.baseCamera);
-    this.camera.lookAt(this.lookPoint);
-    this.scene.fog = new THREE.FogExp2(0x071426, 0.085);
+      this.model = createRobotModel(this.track);
+      this.scene.add(this.model.root);
+      this.model.emitters.forEach((mesh) => this.studio.addEmitter(mesh));
+      this.model.occluders.forEach((mesh) => this.studio.addOccluder(mesh));
+      this.motion = new RobotMotion(this.model.rig);
 
-    this.setupEnvironment();
-    this.buildRoom();
-    this.buildDesk();
-    const built = this.buildRobot();
-    this.rig = built.rig;
-    this.paper = built.paper;
-    this.printerLed = built.printerLed;
-    this.monitorScreen = built.monitorScreen;
+      this.baseQuaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(
+        this.baseCamera, new THREE.Vector3(0.05, 1.2, 0.22), UP,
+      ));
+      this.inverseBaseQuaternion.copy(this.baseQuaternion).invert();
 
-    this.aimYaw = 0;
-    this.aimPitch = 0;
-    this.baseQuat.setFromRotationMatrix(
-      new THREE.Matrix4().lookAt(this.baseCamera, this.lookPoint, UP),
-    );
+      const canvas = this.renderer.domElement;
+      canvas.style.display = 'block';
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      canvas.addEventListener('pointermove', this.trackPointer, { passive: true });
+      canvas.addEventListener('pointerleave', this.clearPointer);
+      canvas.addEventListener('pointercancel', this.clearPointer);
+      this.container.appendChild(canvas);
 
-    this.resizeObserver = new ResizeObserver(() => this.resize());
-    this.resizeObserver.observe(this.container);
-    this.resize();
-    this.animate();
+      this.resize();
+      this.resizeObserver = new ResizeObserver(this.resize);
+      this.resizeObserver.observe(this.container);
+      this.animate();
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
-  private track<T extends { dispose: () => void }>(item: T): T {
-    this.disposables.push(item);
+  private track = <T extends { dispose(): void }>(item: T): T => {
+    this.disposables.add(item);
     return item;
-  }
-
-  private setupEnvironment() {
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const environment = new RoomEnvironment();
-    const envMap = pmrem.fromScene(environment, 0.04);
-    this.scene.environment = envMap.texture;
-    this.scene.environmentIntensity = 0.45;
-    environment.dispose();
-    pmrem.dispose();
-
-    const hemi = new THREE.HemisphereLight(0xa9c8ff, 0x061020, 0.85);
-    this.scene.add(hemi);
-
-    const key = new THREE.DirectionalLight(0xfff1dd, 2.4);
-    key.position.set(2.6, 4.4, 3.1);
-    key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
-    key.shadow.camera.near = 0.5;
-    key.shadow.camera.far = 12;
-    key.shadow.camera.left = -2.6;
-    key.shadow.camera.right = 2.6;
-    key.shadow.camera.top = 3;
-    key.shadow.camera.bottom = -1.5;
-    key.shadow.bias = -0.0008;
-    key.shadow.normalBias = 0.02;
-    this.scene.add(key);
-
-    const rim = new THREE.DirectionalLight(0x4f8cff, 1.7);
-    rim.position.set(-3.2, 2.4, -2.4);
-    this.scene.add(rim);
-
-    const fill = new THREE.DirectionalLight(0x9fd9ff, 0.55);
-    fill.position.set(-1.8, 1.4, 2.6);
-    this.scene.add(fill);
-  }
+  };
 
   private material(color: number, roughness = 0.5, metalness = 0.05) {
     return this.track(
@@ -418,13 +339,10 @@ export class RobotScene {
     wall.receiveShadow = true;
     this.scene.add(wall);
 
+    const wallSeamGeometry = this.track(new THREE.BoxGeometry(0.012, 6, 0.012));
+    const wallSeamMaterial = this.material(0x081426, 0.8, 0);
     for (let i = -2; i <= 2; i += 1) {
-      const seam = new THREE.Mesh(
-        this.track(new THREE.BoxGeometry(0.012, 6, 0.012)),
-        this.track(
-          new THREE.MeshStandardMaterial({ color: 0x081426, roughness: 0.8 }),
-        ),
-      );
+      const seam = new THREE.Mesh(wallSeamGeometry, wallSeamMaterial);
       seam.position.set(i * 1.5, 3, -1.74);
       this.scene.add(seam);
     }
@@ -447,7 +365,7 @@ export class RobotScene {
 
     const diploma = new THREE.Mesh(
       this.track(new THREE.PlaneGeometry(0.62, 0.46)),
-      this.track(new THREE.MeshStandardMaterial({ map: diplomaTexture(), roughness: 0.85 })),
+      this.track(new THREE.MeshStandardMaterial({ map: this.track(diplomaTexture()), roughness: 0.85 })),
     );
     diploma.position.set(-1.18, 1.72, -1.66);
     this.scene.add(diploma);
@@ -487,11 +405,9 @@ export class RobotScene {
     this.scene.add(pot);
 
     const leafMaterial = this.material(0x1d6b52, 0.65, 0.02);
+    const leafGeometry = this.track(new THREE.SphereGeometry(0.13, 12, 10));
     for (let i = 0; i < 7; i += 1) {
-      const leaf = new THREE.Mesh(
-        this.track(new THREE.SphereGeometry(0.13, 12, 10)),
-        leafMaterial,
-      );
+      const leaf = new THREE.Mesh(leafGeometry, leafMaterial);
       const angle = (i / 7) * Math.PI * 2;
       leaf.position.set(
         -1.62 + Math.cos(angle) * 0.12,
@@ -515,21 +431,17 @@ export class RobotScene {
     top.castShadow = true;
     top.receiveShadow = true;
     this.scene.add(top);
+    this.studio.addOccluder(top);
 
     const legMaterial = this.material(0x102a40, 0.55, 0.25);
+    const legGeometry = this.track(new RoundedBoxGeometry(0.06, 0.66, 0.06, 3, 0.012));
     for (const x of [-0.66, 0.86]) {
-      const leg = new THREE.Mesh(
-        this.track(new RoundedBoxGeometry(0.06, 0.66, 0.06, 3, 0.012)),
-        legMaterial,
-      );
+      const leg = new THREE.Mesh(legGeometry, legMaterial);
       leg.position.set(x, 0.33, 0.94);
       leg.castShadow = true;
       this.scene.add(leg);
 
-      const legBack = new THREE.Mesh(
-        this.track(new RoundedBoxGeometry(0.06, 0.66, 0.06, 3, 0.012)),
-        legMaterial,
-      );
+      const legBack = new THREE.Mesh(legGeometry, legMaterial);
       legBack.position.set(x, 0.33, 0.5);
       legBack.castShadow = true;
       this.scene.add(legBack);
@@ -544,7 +456,7 @@ export class RobotScene {
 
     // Monitor (visto por trás)
     const monitor = new THREE.Group();
-    monitor.position.set(0.3, 0.73, 0.9);
+    monitor.position.set(0.37, 0.73, 0.9);
     this.scene.add(monitor);
 
     const shell = new THREE.Mesh(
@@ -554,6 +466,7 @@ export class RobotScene {
     shell.position.set(0, 0.46, 0);
     shell.castShadow = true;
     monitor.add(shell);
+    this.studio.addOccluder(shell);
 
     const lip = new THREE.Mesh(
       this.track(new RoundedBoxGeometry(0.8, 0.02, 0.055, 2, 0.008)),
@@ -593,35 +506,33 @@ export class RobotScene {
     logo.position.set(0, 0.48, 0.024);
     monitor.add(logo);
 
+    const ventGeometry = this.track(new THREE.PlaneGeometry(0.26, 0.004));
+    const ventMaterial = this.material(0x081622, 0.88, 0.05);
     for (let i = 0; i < 6; i += 1) {
-      const vent = new THREE.Mesh(
-        this.track(new THREE.BoxGeometry(0.26, 0.006, 0.002)),
-        this.material(0x0a1b2c, 0.8, 0.1),
-      );
-      vent.position.set(0, 0.34 - i * 0.05, 0.024);
+      const vent = new THREE.Mesh(ventGeometry, ventMaterial);
+      vent.position.set(0, 0.352 - i * 0.016, 0.023);
       monitor.add(vent);
     }
 
     const screen = new THREE.Mesh(
       this.track(new THREE.PlaneGeometry(0.79, 0.45)),
       this.track(
-        new THREE.MeshBasicMaterial({ map: screenTexture(), toneMapped: false }),
+        new THREE.MeshBasicMaterial({ map: this.track(screenTexture()), toneMapped: false }),
       ),
     );
     screen.position.set(0, 0.46, -0.0235);
     screen.rotation.y = Math.PI;
     monitor.add(screen);
-    this.monitorScreen = screen;
 
-    const screenGlow = new THREE.PointLight(0x5fd8ff, 2.6, 2.2, 2);
-    screenGlow.position.set(0.3, 1.14, 0.74);
+    const screenGlow = new THREE.PointLight(0x5fd8ff, 0.65, 2.2, 2);
+    screenGlow.position.set(monitor.position.x, 1.14, 0.74);
     this.scene.add(screenGlow);
 
     // Teclado e mouse
     const keyboard = new THREE.Mesh(
       this.track(new RoundedBoxGeometry(0.46, 0.022, 0.16, 3, 0.008)),
       this.track(
-        new THREE.MeshStandardMaterial({ map: keyboardTexture(), roughness: 0.6, metalness: 0.15 }),
+        new THREE.MeshStandardMaterial({ map: this.track(keyboardTexture()), roughness: 0.6, metalness: 0.15 }),
       ),
     );
     keyboard.position.set(-0.02, 0.742, 0.52);
@@ -667,11 +578,10 @@ export class RobotScene {
     this.scene.add(mugHandle);
 
     // Pilha de papéis
+    const stackedSheetGeometry = this.track(new THREE.PlaneGeometry(0.22, 0.3));
+    const stackedSheetMaterial = this.material(0xe7eef7, 0.9, 0);
     for (let i = 0; i < 3; i += 1) {
-      const sheet = new THREE.Mesh(
-        this.track(new THREE.PlaneGeometry(0.22, 0.3)),
-        this.track(new THREE.MeshStandardMaterial({ color: 0xe7eef7, roughness: 0.9 })),
-      );
+      const sheet = new THREE.Mesh(stackedSheetGeometry, stackedSheetMaterial);
       sheet.rotation.x = -Math.PI / 2;
       sheet.rotation.z = 0.15 + i * 0.08;
       sheet.position.set(0.62, 0.733 + i * 0.004, 0.6);
@@ -713,7 +623,7 @@ export class RobotScene {
     );
     led.position.set(0.14, 0.05, 0.161);
     printer.add(led);
-    this.printerLed = led;
+    this.printerStatus = ledMaterial;
 
     // Luminária
     const lamp = new THREE.Group();
@@ -759,18 +669,16 @@ export class RobotScene {
         new THREE.MeshStandardMaterial({
           color: 0xfff3d6,
           emissive: 0xffd79a,
-          emissiveIntensity: 3,
+          emissiveIntensity: 1.8,
         }),
       ),
     );
     bulb.position.set(0.06, 0.47, -0.12);
     lamp.add(bulb);
 
-    const lampLight = new THREE.SpotLight(0xffd9a0, 7, 2.6, 0.75, 0.6, 1.6);
+    const lampLight = new THREE.SpotLight(0xffd9a0, 4.2, 2.6, 0.75, 0.6, 1.6);
     lampLight.position.set(-0.66, 1.22, 0.42);
     lampLight.target.position.set(0.05, 0.72, 0.6);
-    lampLight.castShadow = true;
-    lampLight.shadow.mapSize.set(512, 512);
     this.scene.add(lampLight);
     this.scene.add(lampLight.target);
 
@@ -778,7 +686,7 @@ export class RobotScene {
       this.track(new THREE.PlaneGeometry(4.4, 2.6)),
       this.track(
         new THREE.MeshBasicMaterial({
-          map: glowTexture('rgba(37, 99, 150, 0.55)'),
+          map: this.track(glowTexture('rgba(37, 99, 150, 0.55)')),
           transparent: true,
           opacity: 0.5,
           depthWrite: false,
@@ -789,374 +697,7 @@ export class RobotScene {
     this.scene.add(bgGlow);
   }
 
-  private buildRobot() {
-    const root = new THREE.Group();
-    // Um pouco mais para trás: os braços ficam inteiros à vista, do ombro ao teclado.
-    root.position.z = -0.06;
-    this.scene.add(root);
-
-    const body = new THREE.Group();
-    root.add(body);
-
-    const white = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xfcfdff,
-        roughness: 0.3,
-        metalness: 0.02,
-        clearcoat: 0.85,
-        clearcoatRoughness: 0.25,
-      }),
-    );
-    const whiteSoft = this.track(
-      new THREE.MeshStandardMaterial({ color: 0xeef5fc, roughness: 0.42, metalness: 0.02 }),
-    );
-    const whiteDark = this.track(
-      new THREE.MeshStandardMaterial({ color: 0xd7e5f2, roughness: 0.5, metalness: 0.05 }),
-    );
-    const teal = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x39c8c2,
-        roughness: 0.32,
-        metalness: 0.22,
-        emissive: 0x0b4f4d,
-        emissiveIntensity: 0.4,
-      }),
-    );
-    const screenShell = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x05080f,
-        roughness: 0.1,
-        metalness: 0.4,
-        clearcoat: 1,
-        clearcoatRoughness: 0.05,
-      }),
-    );
-    const eyeMaterial = this.track(
-      new THREE.MeshBasicMaterial({ color: 0x6fefff, toneMapped: false }),
-    );
-    const browMaterial = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x1a4d5c,
-        emissive: 0x57e6ff,
-        emissiveIntensity: 1.1,
-        roughness: 0.4,
-      }),
-    );
-    const hips = new THREE.Group();
-    hips.position.set(0, 0.7, 0);
-    body.add(hips);
-
-    const torso = new THREE.Group();
-    hips.add(torso);
-
-    // Corpo em formato de ovo, como o modelo de referência
-    const profile: Array<[number, number]> = [
-      [0.015, -0.3],
-      [0.09, -0.295],
-      [0.16, -0.272],
-      [0.222, -0.228],
-      [0.263, -0.16],
-      [0.285, -0.07],
-      [0.292, 0.02],
-      [0.286, 0.11],
-      [0.268, 0.185],
-      [0.235, 0.245],
-      [0.185, 0.295],
-      [0.12, 0.33],
-      [0.045, 0.35],
-    ];
-    const shell = new THREE.Mesh(
-      this.track(
-        new THREE.LatheGeometry(
-          profile.map(([radius, y]) => new THREE.Vector2(radius, y)),
-          56,
-        ),
-      ),
-      white,
-    );
-    shell.castShadow = true;
-    shell.receiveShadow = true;
-    torso.add(shell);
-
-    const neck = new THREE.Mesh(
-      this.track(new THREE.CylinderGeometry(0.1, 0.12, 0.08, 28)),
-      teal,
-    );
-    neck.position.set(0, 0.33, 0);
-    neck.castShadow = true;
-    torso.add(neck);
-
-    const chestAccent = new THREE.Mesh(
-      this.track(new THREE.SphereGeometry(0.055, 24, 18)),
-      teal,
-    );
-    chestAccent.scale.set(1.15, 1.9, 0.4);
-    chestAccent.position.set(0, 0.19, 0.258);
-    torso.add(chestAccent);
-
-    const chestDot = new THREE.Mesh(
-      this.track(new THREE.SphereGeometry(0.012, 14, 12)),
-      whiteDark,
-    );
-    chestDot.position.set(0, 0.055, 0.288);
-    torso.add(chestDot);
-
-    // Cabeça redonda com tela preta
-    const head = new THREE.Group();
-    head.position.set(0, 0.58, 0);
-    torso.add(head);
-
-    const skull = new THREE.Mesh(
-      this.track(new THREE.SphereGeometry(0.285, 48, 36)),
-      white,
-    );
-    skull.scale.set(1, 0.98, 0.95);
-    skull.position.set(0, 0.02, 0);
-    skull.castShadow = true;
-    skull.receiveShadow = true;
-    head.add(skull);
-
-    const face = new THREE.Mesh(
-      this.track(new THREE.SphereGeometry(0.25, 48, 36)),
-      screenShell,
-    );
-    face.scale.set(0.94, 0.82, 0.62);
-    face.position.set(0, 0.03, 0.132);
-    face.castShadow = true;
-    head.add(face);
-
-    const crown = new THREE.Mesh(
-      this.track(new RoundedBoxGeometry(0.17, 0.05, 0.14, 4, 0.024)),
-      teal,
-    );
-    crown.position.set(0, 0.284, 0.028);
-    crown.rotation.x = -0.12;
-    crown.castShadow = true;
-    head.add(crown);
-
-    for (const side of [-1, 1]) {
-      const cap = new THREE.Mesh(
-        this.track(new THREE.CylinderGeometry(0.078, 0.078, 0.055, 30)),
-        whiteSoft,
-      );
-      cap.rotation.z = Math.PI / 2;
-      cap.position.set(side * 0.268, 0.02, 0);
-      cap.castShadow = true;
-      head.add(cap);
-
-      const disc = new THREE.Mesh(
-        this.track(new THREE.CylinderGeometry(0.058, 0.058, 0.062, 30)),
-        teal,
-      );
-      disc.rotation.z = Math.PI / 2;
-      disc.position.set(side * 0.272, 0.02, 0);
-      head.add(disc);
-
-      const earRing = new THREE.Mesh(
-        this.track(new THREE.TorusGeometry(0.062, 0.006, 8, 30)),
-        whiteDark,
-      );
-      earRing.rotation.y = Math.PI / 2;
-      earRing.position.set(side * 0.303, 0.02, 0);
-      head.add(earRing);
-    }
-
-    // Dois olhos redondos e cianos — nada de óculos no rosto
-    const eyeGeometry = this.track(new THREE.SphereGeometry(0.058, 28, 22));
-    eyeGeometry.scale(1, 1, 0.42);
-
-    const eyeL = new THREE.Mesh(eyeGeometry, eyeMaterial);
-    eyeL.position.set(-0.082, 0.045, 0.281);
-    head.add(eyeL);
-
-    const eyeR = new THREE.Mesh(eyeGeometry, eyeMaterial);
-    eyeR.position.set(0.082, 0.045, 0.281);
-    head.add(eyeR);
-
-    const eyeGlowTexture = glowTexture('rgba(96, 232, 255, 0.75)');
-    const eyeGlow = new THREE.Mesh(
-      this.track(new THREE.PlaneGeometry(0.24, 0.2)),
-      this.track(
-        new THREE.MeshBasicMaterial({
-          map: eyeGlowTexture,
-          transparent: true,
-          opacity: 0.4,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        }),
-      ),
-    );
-    eyeGlow.position.set(-0.082, 0.045, 0.288);
-    head.add(eyeGlow);
-    const eyeGlowR = eyeGlow.clone();
-    eyeGlowR.position.x = 0.082;
-    head.add(eyeGlowR);
-
-    const browL = new THREE.Mesh(
-      this.track(new RoundedBoxGeometry(0.085, 0.017, 0.014, 2, 0.007)),
-      browMaterial,
-    );
-    browL.position.set(-0.082, 0.135, 0.258);
-    browL.rotation.z = -0.14;
-    head.add(browL);
-    const browR = new THREE.Mesh(browL.geometry, browMaterial);
-    browR.position.set(0.082, 0.135, 0.258);
-    browR.rotation.z = 0.14;
-    head.add(browR);
-
-    const antenna = new THREE.Group();
-    antenna.position.set(0, 0.3, 0);
-    head.add(antenna);
-
-    const armFor = (side: -1 | 1): ArmRig => {
-      const shoulder = new THREE.Group();
-      // Ombro para fora da casca: o braço inteiro fica visível, do ombro ao teclado.
-      shoulder.position.set(side * 0.3, 0.24, 0.02);
-      torso.add(shoulder);
-
-      const cap = new THREE.Mesh(
-        this.track(new THREE.SphereGeometry(0.078, 20, 16)),
-        white,
-      );
-      cap.scale.set(1, 0.94, 0.94);
-      cap.castShadow = true;
-      shoulder.add(cap);
-
-      const shoulderRing = new THREE.Mesh(
-        this.track(new THREE.TorusGeometry(0.062, 0.007, 8, 24)),
-        teal,
-      );
-      shoulderRing.rotation.y = Math.PI / 2;
-      shoulderRing.position.x = side * 0.052;
-      shoulder.add(shoulderRing);
-
-      const upper = new THREE.Mesh(
-        this.track(new THREE.CapsuleGeometry(0.058, 0.2, 8, 20)),
-        white,
-      );
-      upper.position.set(0, -0.16, 0);
-      upper.castShadow = true;
-      shoulder.add(upper);
-
-      const elbow = new THREE.Group();
-      elbow.position.set(0, -0.32, 0);
-      shoulder.add(elbow);
-
-      const elbowJoint = new THREE.Mesh(
-        this.track(new THREE.SphereGeometry(0.055, 18, 14)),
-        teal,
-      );
-      elbowJoint.scale.set(1, 0.9, 1);
-      elbowJoint.castShadow = true;
-      elbow.add(elbowJoint);
-
-      const lower = new THREE.Mesh(
-        this.track(new THREE.CapsuleGeometry(0.052, 0.19, 8, 20)),
-        whiteSoft,
-      );
-      lower.position.set(0, -0.15, 0);
-      lower.castShadow = true;
-      elbow.add(lower);
-
-      const wrist = new THREE.Group();
-      wrist.position.set(0, -0.32, 0);
-      // Mão inclinada para a frente, como quem apoia os dedos no teclado.
-      wrist.rotation.x = 0.32;
-      elbow.add(wrist);
-
-      const cuff = new THREE.Mesh(
-        this.track(new THREE.TorusGeometry(0.05, 0.008, 8, 22)),
-        teal,
-      );
-      cuff.rotation.x = Math.PI / 2;
-      wrist.add(cuff);
-
-      const handMesh = new THREE.Mesh(
-        this.track(new THREE.SphereGeometry(0.064, 22, 18)),
-        white,
-      );
-      handMesh.scale.set(1, 1.05, 0.85);
-      handMesh.position.set(0, -0.055, 0.01);
-      handMesh.castShadow = true;
-      wrist.add(handMesh);
-
-      for (let f = 0; f < 3; f += 1) {
-        const finger = new THREE.Mesh(
-          this.track(new THREE.CapsuleGeometry(0.015, 0.026, 4, 8)),
-          whiteDark,
-        );
-        finger.position.set((f - 1) * 0.028, -0.105, 0.03);
-        finger.rotation.z = (f - 1) * 0.2;
-        wrist.add(finger);
-      }
-
-      return {
-        side,
-        shoulder,
-        elbow,
-        hand: wrist,
-        target: new THREE.Vector3(side * 0.155, 0.895, 0.5),
-        upperLength: 0.32,
-        lowerLength: 0.32,
-      };
-    };
-
-    const left = armFor(-1);
-    const right = armFor(1);
-
-    // Pernas (sentado)
-    for (const side of [-1, 1]) {
-      const thigh = new THREE.Mesh(
-        this.track(new THREE.CapsuleGeometry(0.082, 0.2, 8, 18)),
-        white,
-      );
-      thigh.rotation.x = Math.PI / 2;
-      thigh.position.set(side * 0.12, -0.05, 0.2);
-      thigh.castShadow = true;
-      hips.add(thigh);
-
-      const knee = new THREE.Mesh(
-        this.track(new THREE.SphereGeometry(0.07, 16, 14)),
-        teal,
-      );
-      knee.position.set(side * 0.12, -0.06, 0.39);
-      knee.castShadow = true;
-      hips.add(knee);
-
-      const shin = new THREE.Mesh(
-        this.track(new THREE.CapsuleGeometry(0.062, 0.34, 8, 16)),
-        whiteSoft,
-      );
-      shin.position.set(side * 0.12, -0.32, 0.39);
-      shin.castShadow = true;
-      hips.add(shin);
-
-      const foot = new THREE.Mesh(
-        this.track(new RoundedBoxGeometry(0.15, 0.075, 0.25, 3, 0.032)),
-        white,
-      );
-      foot.position.set(side * 0.12, -0.58, 0.45);
-      foot.castShadow = true;
-      hips.add(foot);
-    }
-
-    const rig: Rig = {
-      root,
-      body,
-      torso,
-      head,
-      shoulderL: left.shoulder,
-      shoulderR: right.shoulder,
-      arms: { left, right },
-      eyeL,
-      eyeR,
-      browL,
-      browR,
-      antenna,
-      chestGlow: chestDot,
-      faceLights: [eyeGlow, eyeGlowR],
-    } as unknown as Rig;
-
+  private buildProps() {
     // Cadeira
     const chair = new THREE.Group();
     chair.position.set(0, 0, -0.2);
@@ -1201,12 +742,11 @@ export class RobotScene {
     post.castShadow = true;
     chair.add(post);
 
+    const spokeGeometry = this.track(new THREE.BoxGeometry(0.28, 0.025, 0.05));
+    const spokeMaterial = this.material(0x25455c, 0.4, 0.45);
     for (let i = 0; i < 5; i += 1) {
       const angle = (i / 5) * Math.PI * 2;
-      const spoke = new THREE.Mesh(
-        this.track(new THREE.BoxGeometry(0.28, 0.025, 0.05)),
-        this.material(0x25455c, 0.4, 0.45),
-      );
+      const spoke = new THREE.Mesh(spokeGeometry, spokeMaterial);
       spoke.position.set(Math.cos(angle) * 0.14, 0.055, Math.sin(angle) * 0.14);
       spoke.rotation.y = -angle;
       spoke.castShadow = true;
@@ -1215,11 +755,11 @@ export class RobotScene {
 
     // Folha de currículo
     const paper = new THREE.Group();
-    paper.position.copy(this.paperPosition);
+    paper.position.set(0.8, 0.885, 0.7);
     paper.visible = false;
     this.scene.add(paper);
 
-    const texture = paperTexture();
+    const texture = this.track(paperTexture());
     const paperMaterial = this.track(
       new THREE.MeshStandardMaterial({
         map: texture,
@@ -1228,405 +768,203 @@ export class RobotScene {
         side: THREE.DoubleSide,
       }),
     );
-    const sheet = new THREE.Mesh(
-      this.track(new THREE.PlaneGeometry(0.2, 0.27)),
-      paperMaterial,
-    );
+    const sheetGeometry = this.track(new THREE.PlaneGeometry(0.2, 0.27));
+    const sheet = new THREE.Mesh(sheetGeometry, paperMaterial);
     sheet.castShadow = true;
     paper.add(sheet);
-    const sheetBack = new THREE.Mesh(
-      this.track(new THREE.PlaneGeometry(0.2, 0.27)),
-      this.track(
-        new THREE.MeshStandardMaterial({
-          map: texture,
-          roughness: 0.85,
-          side: THREE.DoubleSide,
-        }),
-      ),
-    );
+    this.studio.addOccluder(sheet);
+    const sheetBack = new THREE.Mesh(sheetGeometry, paperMaterial);
     sheetBack.rotation.y = Math.PI;
     sheetBack.position.z = -0.001;
     paper.add(sheetBack);
 
-    this.rig = rig;
-    return { rig, paper, printerLed: this.printerLed, monitorScreen: this.monitorScreen };
+    this.paper = paper;
   }
 
   setMode(mode: RobotMode) {
     if (this.mode === mode) return;
     this.mode = mode;
     this.modeTime = 0;
+
+    if (mode === 'printing' && !this.paper.visible) {
+      this.paper.position.set(0.78, 0.885, 0.9);
+      this.paper.rotation.set(-0.1, 0, 0);
+      this.paperScale = 0.12;
+    }
   }
 
   setComposed(composed: boolean) {
     this.composed = composed;
   }
 
-  private resize() {
-    const width = Math.max(this.container.clientWidth, 1);
-    const height = Math.max(this.container.clientHeight, 1);
-    this.camera.aspect = width / height;
+  private trackPointer = (event: PointerEvent) => {
+    if (event.pointerType !== 'mouse' || this.motionPreference.matches) return;
+    this.motion.setPointer(
+      (event.offsetX / this.width) * 2 - 1,
+      1 - (event.offsetY / this.height) * 2,
+      true,
+    );
+  };
+
+  private clearPointer = () => this.motion.setPointer(0, 0, false);
+
+  private resize = () => {
+    if (this.disposed) return;
+
+    this.width = Math.max(this.container.clientWidth, 1);
+    this.height = Math.max(this.container.clientHeight, 1);
+    this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(width, height, false);
-  }
-
-  private updateCamera(dt: number) {
-    const width = this.container.clientWidth;
-    const height = Math.max(this.container.clientHeight, 1);
-    const aspect = width / height;
-    const mobile = width < 900;
-
+    const mobile = this.width < 900;
+    const aspect = this.camera.aspect;
     const distanceScale = mobile
       ? THREE.MathUtils.clamp(1.35 - (aspect - 0.5) * 0.45, 1.1, 1.5)
       : THREE.MathUtils.clamp(1.14 - (aspect - 1.2) * 0.08, 1, 1.16);
 
     this.camera.position.set(
       this.baseCamera.x,
-      mobile ? this.baseCamera.y + 0.1 : this.baseCamera.y,
+      this.baseCamera.y + (mobile ? 0.1 : 0),
       this.baseCamera.z * distanceScale,
     );
+    this.studio.resize(this.width, this.height);
+  };
 
-    const desired = mobile
-      ? this.composed
-        ? new THREE.Vector2(-0.04, 0.44)
-        : new THREE.Vector2(-0.02, 0.16)
-      : this.composed
-        ? new THREE.Vector2(-0.5, 0.2)
-        : new THREE.Vector2(0.14, 0.12);
+  private updateCamera(dt: number) {
+    const mobile = this.width < 900;
+    const stacked = this.composed && this.width <= STACKED_PANEL_WIDTH;
+    const shortViewport = THREE.MathUtils.clamp((800 - this.height) / 320, 0, 1);
+    const frameX = this.composed ? (stacked ? -0.04 : -0.5) : (mobile ? -0.02 : 0.14);
+    const frameY = this.composed ? (stacked ? 0.7 + shortViewport * 0.055 : 0.2) : (mobile ? 0.16 : 0.12);
+    this.mobileAnchorBlend = damp(this.mobileAnchorBlend, stacked ? 1 : 0, 6, dt);
+    const rayX = frameX * this.tanHalfFov * this.camera.aspect;
+    const rayY = frameY * this.tanHalfFov;
 
-    this.desiredNdc.lerp(desired, 1 - Math.exp(-4.2 * dt));
+    this.model.rig.head.getWorldPosition(this.headPosition);
+    const local = this.localHead.copy(this.headPosition);
+    local.y += 0.24;
+    local.sub(this.camera.position).applyQuaternion(this.inverseBaseQuaternion).normalize();
 
-    const headTarget = new THREE.Vector3();
-    this.rig.head.getWorldPosition(headTarget);
-    headTarget.y += 0.24;
+    // Match the framing ray with pitch first (which preserves X), then yaw (which preserves Y).
+    const rayLength = Math.hypot(rayX, rayY, 1);
+    const pitch = THREE.MathUtils.clamp(
+      Math.asin(THREE.MathUtils.clamp((local.y * rayLength) / Math.hypot(rayY, 1), -1, 1))
+        - Math.atan(rayY),
+      -0.55,
+      0.55,
+    );
+    const pitchedRayZ = rayY * Math.sin(pitch) - Math.cos(pitch);
+    const yaw = Math.atan2(rayX, -pitchedRayZ) - Math.atan2(local.x, -local.z);
+    this.aimYaw = this.cameraInitialized ? damp(this.aimYaw, yaw, 4.2, dt) : yaw;
+    this.aimPitch = this.cameraInitialized ? damp(this.aimPitch, pitch, 4.2, dt) : pitch;
+    this.cameraInitialized = true;
 
-    this.camera.quaternion.copy(this.baseQuat);
-    const vfov = THREE.MathUtils.degToRad(this.camera.fov);
-    const hfov = 2 * Math.atan(Math.tan(vfov / 2) * aspect);
-
-    for (let i = 0; i < 3; i += 1) {
-      this.camera.updateMatrixWorld();
-      tmpV.copy(headTarget).project(this.camera);
-      const errX = this.desiredNdc.x - tmpV.x;
-      const errY = this.desiredNdc.y - tmpV.y;
-      this.aimYaw += errX * hfov * 0.42;
-      this.aimPitch -= errY * vfov * 0.42;
-      this.aimPitch = clamp(this.aimPitch, -0.55, 0.55);
-
-      tmpQ.setFromAxisAngle(UP, this.aimYaw);
-      tmpQ2.setFromAxisAngle(new THREE.Vector3(1, 0, 0), this.aimPitch);
-      this.camera.quaternion.copy(this.baseQuat).multiply(tmpQ).multiply(tmpQ2);
-    }
-    this.camera.updateMatrixWorld();
+    this.yawQuaternion.setFromAxisAngle(UP, this.aimYaw);
+    this.pitchQuaternion.setFromAxisAngle(RIGHT, this.aimPitch);
+    this.camera.quaternion.copy(this.baseQuaternion).multiply(this.yawQuaternion).multiply(this.pitchQuaternion);
   }
 
-  private updatePose(dt: number) {
+  private updateProps(dt: number, reducedMotion: boolean) {
     const t = this.modeTime;
-    const target = this.target;
-    const head = this.rig.head;
+    const printing = this.mode === 'printing';
+    const reading = this.mode === 'reading';
+    const showingPaper = printing || reading;
+    const stowingPaper = this.mode === 'analyzing' || this.mode === 'typing';
+    const position = this.paperTargetPosition;
+    const rotation = this.paperTargetRotation;
+    let scale = 1;
+    let speed = 3.4;
 
-    const keys = Object.keys(this.pose) as Array<keyof typeof this.pose>;
-    target.headYaw = 0.06;
-    target.headPitch = 0.16;
-    target.headRoll = Math.sin(t * 0.55) * 0.012;
-    target.torsoYaw = 0;
-    target.torsoPitch = 0.025;
-    target.bodyY = 0;
-    target.bodyTilt = 0;
-    target.eyeWide = 1;
-    target.eyeLift = 0;
-    target.browRaise = 0.012;
-    target.browTilt = 0.02;
-    target.antennaSway = Math.sin(t * 1.6) * 0.06 + Math.sin(t * 0.7) * 0.03;
-
-    const targetL = new THREE.Vector3(-0.165, 0.888, 0.5);
-    const targetR = new THREE.Vector3(0.125, 0.888, 0.5);
-    let armSpeed = 9;
-
-    switch (this.mode) {
-      case 'typing':
-      case 'analyzing': {
-        const speed = this.mode === 'analyzing' ? 1.7 : 1;
-        const focused = this.mode === 'analyzing';
-        target.headPitch = 0.2 + Math.sin(t * 2.1) * 0.015;
-        target.headYaw = 0.06 + Math.sin(t * 0.7) * 0.04;
-        target.eyeWide = focused ? 0.9 : 0.96;
-        target.eyeLift = focused ? -0.006 : -0.002;
-        target.browRaise = focused ? 0.004 : 0.008;
-        target.browTilt = 0.05;
-        targetL.set(
-          -0.165 + Math.sin(t * 11 * speed) * 0.011,
-          0.888 + Math.sin(t * 15 * speed) * 0.005,
-          0.5 + Math.cos(t * 9 * speed) * 0.009,
-        );
-        targetR.set(
-          0.125 + Math.sin(t * 12 * speed + 1.8) * 0.011,
-          0.888 + Math.cos(t * 14 * speed + 0.6) * 0.005,
-          0.5 + Math.sin(t * 10 * speed + 2.4) * 0.009,
-        );
-        target.torsoPitch = 0.035 + Math.sin(t * 1.4) * 0.008;
-        armSpeed = 11;
-        break;
-      }
-      case 'notice': {
-        // Para de digitar, levanta a cabeça e olha para quem chamou. Sem pulo, sem susto.
-        target.headYaw = -0.28;
-        target.headPitch = -0.02;
-        target.headRoll = 0.02;
-        target.torsoYaw = -0.03;
-        target.torsoPitch = 0.015;
-        target.eyeWide = 1.18;
-        target.eyeLift = 0.008;
-        target.browRaise = 0.034;
-        target.browTilt = -0.02;
-        target.antennaSway = 0.08;
-        armSpeed = 6;
-        break;
-      }
-      case 'greet':
-      case 'goodbye': {
-        const wave = Math.sin(t * 9) * 0.06;
-        const soft = this.mode === 'goodbye' ? 0.8 : 1;
-        target.headYaw = -0.24;
-        target.headPitch = -0.01;
-        target.headRoll = 0.05 + Math.sin(t * 4) * 0.03;
-        target.torsoYaw = -0.03;
-        target.browRaise = 0.028;
-        target.browTilt = -0.01;
-        target.eyeWide = soft > 0.9 ? 1.14 : 1.04;
-        target.eyeLift = 0.006;
-        targetL.set(-0.24, 0.835, 0.36);
-        targetR.set(0.36 + wave, 1.32 + Math.sin(t * 9 + 1) * 0.03, 0.36);
-        targetR.y += (1 - soft) * -0.1;
-        armSpeed = 7;
-        break;
-      }
-      case 'attentive': {
-        target.headYaw = -0.3 + Math.sin(t * 0.8) * 0.04;
-        target.headPitch = 0.01 + Math.sin(t * 1.2) * 0.012;
-        target.headRoll = 0.03;
-        target.torsoYaw = -0.02;
-        target.browRaise = 0.018;
-        target.eyeWide = 1.06;
-        target.eyeLift = 0.002;
-        targetL.set(-0.24, 0.835, 0.36);
-        targetR.set(0.24, 0.835, 0.36);
-        armSpeed = 5;
-        break;
-      }
-      case 'printing': {
-        target.headYaw = 0.44;
-        target.headPitch = 0.06;
-        target.headRoll = -0.04;
-        target.torsoYaw = 0.06;
-        target.eyeWide = 1;
-        target.eyeLift = 0.004;
-        target.browRaise = 0.022;
-        targetL.set(-0.24, 0.835, 0.36);
-        targetR.set(0.5, 0.95, 0.46);
-        armSpeed = 4;
-        break;
-      }
-      case 'reading': {
-        const scan = Math.sin(t * 1.7) * 0.05;
-        target.headPitch = 0.22;
-        target.headYaw = -0.04 + scan;
-        target.headRoll = -0.03;
-        target.browRaise = 0.006;
-        target.browTilt = 0.04;
-        target.eyeWide = 0.94;
-        target.eyeLift = -0.006;
-        targetL.set(-0.19, 1.0, 0.46);
-        targetR.set(0.19, 1.0, 0.46);
-        armSpeed = 6;
-        break;
-      }
-      case 'sad': {
-        const shake = Math.sin(t * 2.2) * 0.07;
-        target.headPitch = 0.3;
-        target.headYaw = shake;
-        target.headRoll = Math.sin(t * 2.2 + 0.6) * 0.04;
-        target.torsoPitch = 0.1;
-        target.bodyY = -0.006;
-        target.eyeWide = 0.78;
-        target.eyeLift = -0.014;
-        target.browRaise = -0.006;
-        target.browTilt = 0.22;
-        targetL.set(-0.2, 0.72, 0.3);
-        targetR.set(0.2, 0.72, 0.3);
-        armSpeed = 3.5;
-        break;
-      }
+    if (printing) {
+      const progress = 1 - (1 - Math.min(t / 1.1, 1)) ** 3;
+      position.set(0.78, 0.885 + progress * 0.005, 0.9 + progress * 0.11);
+      rotation.set(-0.1, 0, reducedMotion ? 0 : Math.sin(t * 3) * 0.01);
+      scale = 0.12 + progress * 0.88;
+      speed = 12;
+    } else if (reading) {
+      position.set(-0.02, 1.06, 0.47);
+      rotation.set(-0.28, 0.04, 0.02);
+    } else if (stowingPaper) {
+      position.set(0.4, 0.3, 0.5);
+      rotation.set(-0.18, 0.04, 0.02);
+      scale = 0.4;
+      speed = 4;
     }
 
-    const rate = 7.5;
-    for (const key of keys) {
-      this.pose[key] = damp(this.pose[key], target[key], key.startsWith('head') ? 8 : rate, dt);
-    }
-
-    head.rotation.set(this.pose.headPitch, this.pose.headYaw, this.pose.headRoll);
-    this.rig.torso.rotation.set(this.pose.torsoPitch, this.pose.torsoYaw, 0);
-    this.rig.body.position.y = this.pose.bodyY;
-    this.rig.body.rotation.x = this.pose.bodyTilt;
-    this.rig.antenna.rotation.z = this.pose.antennaSway + Math.sin(t * 0.9) * 0.02;
-
-    // Olhos sempre redondos: só mudam de tamanho (e piscam), nunca de forma.
-    const eyeScale = Math.max(0.06, this.pose.eyeWide);
-    this.rig.eyeL.scale.setScalar(eyeScale);
-    this.rig.eyeR.scale.setScalar(eyeScale);
-    this.rig.eyeL.position.y = 0.045 + this.pose.eyeLift;
-    this.rig.eyeR.position.y = 0.045 + this.pose.eyeLift;
-
-    const blinkPhase = t % 4.3;
-    const blink = blinkPhase > 4.05 ? Math.max(0.12, Math.abs(blinkPhase - 4.18) / 0.13) : 1;
-    if (blink < 1) {
-      this.rig.eyeL.scale.y *= blink;
-      this.rig.eyeR.scale.y *= blink;
-    }
-
-    this.rig.browL.position.y = 0.135 + this.pose.browRaise;
-    this.rig.browR.position.y = 0.135 + this.pose.browRaise;
-    this.rig.browL.rotation.z = -0.04 + this.pose.browTilt;
-    this.rig.browR.rotation.z = 0.04 - this.pose.browTilt;
-
-
-    this.rig.arms.left.target.lerp(tmpV.copy(targetL), 1 - Math.exp(-armSpeed * dt));
-    this.rig.arms.right.target.lerp(tmpV.copy(targetR), 1 - Math.exp(-armSpeed * dt));
-  }
-
-  private solveArm(arm: ArmRig) {
-    const shoulder = arm.shoulder;
-    shoulder.updateWorldMatrix(true, false);
-    const shoulderPos = tmpV.setFromMatrixPosition(shoulder.matrixWorld);
-    const target = arm.target;
-
-    const toTarget = tmpV2.copy(target).sub(shoulderPos);
-    let distance = toTarget.length();
-    const maxReach = arm.upperLength + arm.lowerLength - 0.004;
-    distance = clamp(distance, 0.12, maxReach);
-
-    const dir = toTarget.normalize();
-    const cosA =
-      (arm.upperLength * arm.upperLength + distance * distance - arm.lowerLength * arm.lowerLength) /
-      (2 * arm.upperLength * distance);
-    const angleA = Math.acos(clamp(cosA, -1, 1));
-
-    // Pole espelhado: o cotovelo cai para baixo e para fora do tronco, como um braço de verdade.
-    const pole = new THREE.Vector3(arm.side * 0.7, -0.9, -0.2).normalize();
-    const bendAxis = new THREE.Vector3().crossVectors(dir, pole);
-    if (bendAxis.lengthSq() < 1e-5) bendAxis.set(1, 0, 0);
-    bendAxis.normalize();
-
-    const upperDir = dir.clone().applyAxisAngle(bendAxis, angleA);
-    const elbowPos = shoulderPos.clone().addScaledVector(upperDir, arm.upperLength);
-    const foreDir = target.clone().sub(elbowPos).normalize();
-
-    const parentQ = new THREE.Quaternion().setFromRotationMatrix(shoulder.parent!.matrixWorld);
-    const shoulderWorldQ = new THREE.Quaternion().setFromUnitVectors(DOWN, upperDir);
-    shoulder.quaternion.copy(parentQ.invert().multiply(shoulderWorldQ));
-
-    shoulder.updateWorldMatrix(false, true);
-    const elbowParentQ = new THREE.Quaternion().setFromRotationMatrix(shoulder.matrixWorld);
-    const elbowWorldQ = new THREE.Quaternion().setFromUnitVectors(DOWN, foreDir);
-    arm.elbow.quaternion.copy(elbowParentQ.invert().multiply(elbowWorldQ));
-  }
-
-  private updateProps(dt: number) {
-    const t = this.modeTime;
     const paper = this.paper;
-
-    let visibleTarget = 0;
-    const heldPos = new THREE.Vector3(-0.02, 1.06, 0.47);
-    const heldRot = new THREE.Euler(-0.28, 0.04, 0.02);
-
-    if (this.mode === 'printing') {
-      visibleTarget = 1;
-      const progress = easeOutCubic(t / 1.1);
-      this.paperPosition.set(0.78, 0.885 + progress * 0.005, 0.9 + progress * 0.11);
-      this.paperRotation.set(-0.1, 0, Math.sin(t * 3) * 0.01);
-      this.paperScale = 0.12 + progress * 0.88;
-    } else if (this.mode === 'reading') {
-      visibleTarget = 1;
-      this.paperPosition.lerp(heldPos, 1 - Math.exp(-3.4 * dt));
-      this.paperRotation.x = damp(this.paperRotation.x, heldRot.x, 3.4, dt);
-      this.paperRotation.y = damp(this.paperRotation.y, heldRot.y, 3.4, dt);
-      this.paperRotation.z = damp(this.paperRotation.z, heldRot.z, 3.4, dt);
-      this.paperScale = damp(this.paperScale, 1, 3.4, dt);
-    } else if (this.mode === 'sad') {
-      visibleTarget = 0;
-    } else if (this.mode === 'analyzing' || this.mode === 'typing') {
-      visibleTarget = 0;
-      this.paperPosition.lerp(new THREE.Vector3(0.4, 0.3, 0.5), 1 - Math.exp(-4 * dt));
-      this.paperScale = damp(this.paperScale, 0.4, 4, dt);
+    if (showingPaper || stowingPaper) {
+      paper.position.lerp(position, 1 - Math.exp(-speed * dt));
+      paper.rotation.set(
+        damp(paper.rotation.x, rotation.x, speed, dt),
+        damp(paper.rotation.y, rotation.y, speed, dt),
+        damp(paper.rotation.z, rotation.z, speed, dt),
+      );
+      this.paperScale = damp(this.paperScale, scale, speed, dt);
     }
-
-    this.paperVisible = damp(this.paperVisible, visibleTarget, 5, dt);
+    this.paperVisible = damp(this.paperVisible, showingPaper ? 1 : 0, 5, dt);
     paper.visible = this.paperVisible > 0.02;
-    paper.position.copy(this.paperPosition);
-    paper.rotation.copy(this.paperRotation);
-    const breathe = 1 + Math.sin(t * 2) * 0.004;
+    const breathe = reducedMotion ? 1 : 1 + Math.sin(this.clock.elapsedTime * 2) * 0.004;
     paper.scale.setScalar(this.paperScale * this.paperVisible * breathe);
 
-    const ledMaterial = this.printerLed.material as THREE.MeshStandardMaterial;
-    if (this.mode === 'printing') {
-      ledMaterial.emissiveIntensity = 1.2 + Math.sin(t * 22) * 1.1;
-    } else {
-      ledMaterial.emissiveIntensity = damp(ledMaterial.emissiveIntensity, 1.1, 4, dt);
-    }
+    const led = this.printerStatus;
+    const ledTarget = printing && !reducedMotion ? 1.2 + Math.sin(t * 12) * 0.58 : 1.1;
+    led.emissiveIntensity = damp(led.emissiveIntensity, ledTarget, 10, dt);
+  }
 
-    const screenMaterial = this.monitorScreen.material as THREE.MeshBasicMaterial;
-    screenMaterial.opacity = 1;
+  private updateIndicators() {
+    const { materials, eyeHaloMaterial, coreHaloMaterial } = this.model;
+    const { blinkOpenness, eyeIntensity, coreIntensity } = this.motion;
+    materials.eye.emissiveIntensity = 1.65 * eyeIntensity;
+    materials.brow.emissiveIntensity = 0.9 * (0.8 + 0.2 * eyeIntensity);
+    materials.core.emissiveIntensity = 1.23 * coreIntensity;
+    eyeHaloMaterial.opacity = 0.16 * blinkOpenness * Math.min(eyeIntensity, 1.2);
+    coreHaloMaterial.opacity = 0.14 * coreIntensity;
   }
 
   private animate = () => {
     if (this.disposed) return;
-    this.frame = requestAnimationFrame(this.animate);
-    this.tick += 1;
     const dt = Math.min(this.clock.getDelta(), 0.05);
+    const reducedMotion = this.motionPreference.matches;
     this.modeTime += dt;
-
-    this.scene.updateMatrixWorld(true);
-    this.updatePose(dt);
-    this.scene.updateMatrixWorld(true);
-    this.solveArm(this.rig.arms.left);
-    this.solveArm(this.rig.arms.right);
-    this.scene.updateMatrixWorld(true);
-    this.updateProps(dt);
+    this.motion.update(this.mode, this.modeTime, dt, reducedMotion);
+    this.updateProps(dt, reducedMotion);
+    this.updateIndicators();
     this.updateCamera(dt);
+    this.studio.render(dt);
 
-    this.renderer.render(this.scene, this.camera);
-
-    if (this.onAnchor && this.tick % 2 === 0) {
-      const pos = new THREE.Vector3();
-      this.rig.head.getWorldPosition(pos);
+    this.anchorElapsed += dt;
+    if (this.onAnchor && this.anchorElapsed >= ANCHOR_INTERVAL) {
+      this.anchorElapsed %= ANCHOR_INTERVAL;
+      const pos = this.anchorPosition.copy(this.headPosition);
       pos.y += 0.46;
       pos.project(this.camera);
-      const width = this.container.clientWidth;
-      const height = this.container.clientHeight;
+      const anchorY = (-pos.y * 0.5 + 0.5) * this.height;
+      const minimumAnchorY = Math.min(this.height * 0.21, 170);
       this.onAnchor({
-        x: (pos.x * 0.5 + 0.5) * width,
-        y: (-pos.y * 0.5 + 0.5) * height,
-        visible: pos.z < 1,
+        x: (pos.x * 0.5 + 0.5) * this.width,
+        y: THREE.MathUtils.lerp(anchorY, Math.max(anchorY, minimumAnchorY), this.mobileAnchorBlend),
+        visible: pos.z >= -1 && pos.z <= 1,
       });
     }
+
+    if (!this.disposed) this.frame = requestAnimationFrame(this.animate);
   };
 
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.frame);
+    this.clock.stop();
     this.resizeObserver?.disconnect();
-    this.scene.traverse((object) => {
-      const mesh = object as THREE.Mesh;
-      if (mesh.geometry) mesh.geometry.dispose();
-      const material = mesh.material;
-      if (Array.isArray(material)) material.forEach((m) => m.dispose());
-      else if (material) material.dispose();
-    });
+
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener('pointermove', this.trackPointer);
+    canvas.removeEventListener('pointerleave', this.clearPointer);
+    canvas.removeEventListener('pointercancel', this.clearPointer);
+    this.studio?.dispose();
     this.disposables.forEach((item) => item.dispose());
+    this.disposables.clear();
+    this.scene.clear();
     this.renderer.dispose();
-    if (this.renderer.domElement.parentElement === this.container) {
-      this.container.removeChild(this.renderer.domElement);
-    }
+    canvas.remove();
   }
 }

@@ -257,10 +257,11 @@ button {
 }
 
 .bubble {
+  --bubble-lift: calc(-100% - 10px);
   position: absolute;
   left: var(--bx, 50%);
   top: var(--by, 50%);
-  transform: translate(-50%, calc(-100% - 10px));
+  transform: translate(-50%, var(--bubble-lift));
   width: max-content;
   max-width: min(390px, 84vw);
   padding: 0;
@@ -1647,11 +1648,11 @@ li.missing .tick {
 @keyframes bubbleIn {
   from {
     opacity: 0;
-    transform: translate(-50%, calc(-100% - 2px)) scale(0.96);
+    transform: translate(-50%, calc(var(--bubble-lift) + 8px)) scale(0.96);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, calc(-100% - 10px)) scale(1);
+    transform: translate(-50%, var(--bubble-lift)) scale(1);
   }
 }
 
@@ -1734,7 +1735,15 @@ li.missing .tick {
   }
 
   .bubble {
+    --bubble-lift: max(calc(-100% - 10px), calc(58px - var(--by, 58px)));
     max-width: min(320px, 88vw);
+  }
+
+  .app:has(> .panel.open) .bubble-inner {
+    max-height: max(56px, calc(34vh - 80px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
   }
 
   .analysis-hero {
