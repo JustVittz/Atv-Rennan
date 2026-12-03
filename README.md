@@ -1,6 +1,7 @@
 # integrantes 
 
-Klinger Felix 00000867888
+Klinger Felix - 867888
+Vittor Vinicius - 868023
 
 
 # Prof. Byte
